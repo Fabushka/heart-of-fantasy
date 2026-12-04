@@ -13,9 +13,15 @@ export const S = {
   immunityRounds: () => setting("dreadMeltdownImmunity"),
   sound: () => setting("dreadMeltdownSound"),
   volume: () => setting("dreadMeltdownVolume"),
+  rerollMinutes: () => Number(setting('dreadRerollMinutes')) || 5,
 };
 
 export function registerDreadSettings() {
+  registerSetting('dreadRerollMinutes', {
+    name: 'Ужас: окно обработки переброса (минуты)',
+    hint: 'От первого броска: переброс заменяет последствия Ужаса. До Срыва мастер подтверждает применение отдельно. Подтверждённый Срыв уже не откатывается.',
+    type: Number, default: 5, range: { min: 1, max: 60, step: 1 },
+  });
   registerSetting("dreadEnabled", {
     name: "Ужас: подсистема включена",
     hint: "Отслеживание Ужаса, Испугов и Срывов. Меняется после перезагрузки.",

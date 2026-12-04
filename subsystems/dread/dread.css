@@ -89,6 +89,27 @@
 }
 .hof-button:disabled, .hof-button.hof-used { opacity: 0.45; cursor: default; }
 
+/* Explicit colors also fix older chat cards without the hof-button class. */
+.chat-message .hof-card button[data-hof-action] {
+  display: block;
+  width: 100%;
+  min-height: 34px;
+  height: auto;
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  background: #702232;
+  color: #fff;
+  border: 1px solid #bd8490;
+  border-radius: 4px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: normal;
+  text-shadow: none;
+}
+.chat-message .hof-card button[data-hof-action]:hover:not(:disabled) { background: #953346; }
+.chat-message .hof-card button[data-hof-action]:focus-visible { outline: 2px solid #ffe3a0; outline-offset: 2px; }
+.chat-message .hof-card button[data-hof-action]:disabled { opacity: 0.65; cursor: default; }
+
 /* Настроение Срывов */
 .hof-mood-despair  { --hof-accent: #4a6a8a; --hof-bg: linear-gradient(160deg, #10151c 0%, #1c2733 100%); }
 .hof-mood-rage     { --hof-accent: #b3261e; --hof-bg: linear-gradient(160deg, #1f0b0b 0%, #3a1111 100%); }

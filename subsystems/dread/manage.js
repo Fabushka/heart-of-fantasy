@@ -1,7 +1,7 @@
 // Диалог ГМ «Ужас — управление».
-import { selectedActors, addItem } from "../../core/pf2e.js";
+import { addItem } from "../../core/pf2e.js";
 import { S } from "./settings.js";
-import { getDread, dreadValue, dreadSource, setDread, partyInZone } from "./state.js";
+import { getDread, dreadValue, dreadSource, setDread, partyInZone, selectedOrParty } from "./state.js";
 import { applyDread } from "./growth.js";
 import { meltdown } from "./meltdown.js";
 import { MELTDOWNS } from "./meltdowns.js";
@@ -88,13 +88,13 @@ async function pickMeltdown() {
 }
 
 const ACTIONS = [
-  ["enter", "Войти в зону (выделенные)"],
-  ["plus", "+1 Ужас (выделенные)"],
-  ["minus", "−1 Ужас (выделенные)"],
-  ["flee", "Бегство весь ход: −2 (выделенные)"],
-  ["leave", "Выйти из зоны (выделенные)"],
-  ["meltdown", "Срыв (выделенные)"],
-  ["meltdownPick", "Срыв: выбрать вариант (выделенные)"],
+  ["enter", "Войти в зону (выделенные / партия)"],
+  ["plus", "+1 Ужас (выделенные / партия)"],
+  ["minus", "−1 Ужас (выделенные / партия)"],
+  ["flee", "Бегство весь ход: −2 (выделенные / партия)"],
+  ["leave", "Выйти из зоны (выделенные / партия)"],
+  ["meltdown", "Срыв (выделенные / партия)"],
+  ["meltdownPick", "Срыв: выбрать вариант (выделенные / партия)"],
   ["check", "Проверка Ужаса: 10 минут исследования (партия в зоне)"],
   ["scare", "Испуг: выбрать (партия в зоне)"],
   ["clear", "Снять все Испуги"],
@@ -105,7 +105,7 @@ const NEED_SELECTED = new Set(["enter", "plus", "minus", "flee", "leave", "meltd
 export async function manage() {
   if (!game.user.isGM) return ui.notifications.warn("Ужас: только для ГМ.");
   if (!S.enabled()) return ui.notifications.warn("Ужас выключен в настройках модуля.");
-  const actors = selectedActors();
+  const actors = selectedOrParty();
   const party = partyInZone(canvas.scene);
   const selected = actors.length ? actors.map((a) => `${a.name}: ${getDread(a)?.system.badge?.value ?? "вне зоны"}`).join("<br>") : "не выделены";
   const inZone = party.length ? party.map((a) => `${a.name} ${dreadValue(a)}`).join(", ") : "никого";
@@ -113,12 +113,12 @@ export async function manage() {
 
   const action = await ask(
     "Ужас",
-    `<p><b>Выделены:</b><br>${selected}</p><p><b>В зоне на сцене:</b> ${inZone}</p><p><b>Биом:</b> ${biome}</p>` +
+    `<p><b>Цели (без выделения — партия на сцене):</b><br>${selected}</p><p><b>В зоне на сцене:</b> ${inZone}</p><p><b>Биом:</b> ${biome}</p>` +
       `<div class="form-group">${select("action", ACTIONS)}</div>`,
     (el) => el.action.value,
   );
   if (!action || action === "cancel") return;
-  if (NEED_SELECTED.has(action) && !actors.length) return ui.notifications.warn("Ужас: выделите токены персонажей.");
+  if (NEED_SELECTED.has(action) && !actors.length) return ui.notifications.warn("Ужас: на сцене нет партии и нет выделенных токенов.");
 
   switch (action) {
     case "enter": return enterZone(actors);

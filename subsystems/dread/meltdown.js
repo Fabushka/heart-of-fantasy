@@ -1,8 +1,8 @@
 // Срыв: на Ужасе 5 — случайное состояние (1d5) и вариант (1d3), Ужас падает до 1,
 // затем передышка: новый Срыв не случается N раундов. Если к концу передышки Ужас 5 — Срыв сразу.
-import { rounds, addItem, makeEffect, rollDie, sceneOf, selectedActors } from "../../core/pf2e.js";
+import { rounds, addItem, makeEffect, rollDie, sceneOf } from "../../core/pf2e.js";
 import { S } from "./settings.js";
-import { IMMUNITY_SLUG, getDread, dreadValue, setDread, MAX_DREAD } from "./state.js";
+import { IMMUNITY_SLUG, getDread, dreadValue, setDread, MAX_DREAD, selectedOrParty } from "./state.js";
 import { MELTDOWNS } from "./meltdowns.js";
 import { checkScareEnd } from "./scares/engine.js";
 
@@ -97,6 +97,7 @@ export async function meltdown(actor, { state: forcedState = null, variant: forc
 // Передышка кончилась, а Ужас уже 5 — Срыв сразу
 export async function onImmunityGone(actor) {
   if (!actor || game.users.activeGM !== game.user) return;
+  if (getDread(actor)?.getFlag("world", "dreadPending")) return;
   if (dreadValue(actor) >= MAX_DREAD && !isImmune(actor)) await meltdown(actor);
 }
 
@@ -110,7 +111,7 @@ export async function sweepExpiredImmunity(actors) {
 
 export async function meltdownSelected() {
   if (!game.user.isGM) return ui.notifications.warn("Срыв: только для ГМ.");
-  const actors = selectedActors();
-  if (!actors.length) return ui.notifications.warn("Срыв: выделите токены персонажей.");
+  const actors = selectedOrParty();
+  if (!actors.length) return ui.notifications.warn("Срыв: на сцене нет партии и нет выделенных токенов.");
   for (const a of actors) await meltdown(a);
 }

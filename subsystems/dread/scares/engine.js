@@ -7,6 +7,8 @@ import { TAG, dreadValue, partyInZone } from "../state.js";
 import { summonButton, pickSummon, dismissSummons } from "./summons.js";
 import { scareFlags } from "./helpers.js";
 import { BIOMES, getBiome, scareList, findScare } from "./biomes.js";
+import { ID } from '../../../core/settings.js';
+import { INSTANCE, targetHelperFlags, actorCheckButtons } from './chat.js';
 
 export const TABLE_LABEL = { combat: "бой", exploration: "исследование" };
 
@@ -21,6 +23,7 @@ const say = async (html, extra = {}) => ChatMessage.create({ content: await enri
 export function effectiveDegree(ctx, nat, dv) {
   let deg = DEGREES.indexOf(ctx.outcome ?? "");
   if (deg < 0) return null;
+  if (ctx.hofDegreeResolved) return deg;
   const expected = dv > 1 && nat > 1 && nat <= dv;
   if (expected && ctx.outcome === ctx.unadjustedOutcome && deg > 0) deg -= 1;
   return deg;
@@ -38,7 +41,7 @@ export function scareCooldownLeft() {
 // ---------- карточка ----------
 function scareCard(S_, table, n, env, targets, extra) {
   const checkLine = S_.check
-    ? `<p class="hof-check"><b>Проверка:</b> @Check[${S_.check}|dc:${env.dc}|name:Испуг: ${S_.name}|options:${TAG.scare},${TAG.scare}:${S_.id}]` +
+    ? `<p class="hof-check"><b>Проверка:</b> @Check[${S_.check}|dc:${env.dc}|name:Испуг: ${S_.name}|options:${TAG.scare},${TAG.scare}:${S_.id},${INSTANCE}:${env.instance}]` +
       ` <span class="hof-muted">штраф −(Ужас − 1)</span></p>`
     : "";
   const outcomes = S_.outcomes
@@ -48,7 +51,7 @@ function scareCard(S_, table, n, env, targets, extra) {
     ? `<p class="hof-targets"><b>${S_.targets === "one" ? "Цель" : "Цели"}:</b> ${targets.map((a) => `${a.name} <span class="hof-muted">(Ужас ${dreadValue(a)})</span>`).join(", ")}</p>`
     : "";
   return `
-<div class="hof-card hof-scare hof-table-${table}">
+<div class="chat-card hof-card hof-scare hof-table-${table}">
   <header>
     <img class="hof-icon" src="${S_.img ?? "icons/svg/hazard.svg"}" alt="">
     <div>
@@ -60,6 +63,8 @@ function scareCard(S_, table, n, env, targets, extra) {
   ${checkLine}
   ${outcomes}
   ${who}
+  ${S_.check ? actorCheckButtons(targets, S_.check, env.instance) : ''}
+  ${S_.check ? `<p class="hof-note">Последствия проверки применяются автоматически. Окно обработки переброса — ${S.rerollMinutes()} мин. от первого броска. Подтверждение мастера требуется только перед Срывом.</p>` : ''}
   ${extra ?? ""}
   ${S_.note ? `<p class="hof-note">${S_.note}</p>` : ""}
 </div>`;
@@ -84,7 +89,7 @@ export async function triggerScare(party, scene, reason = "", { force = false, t
   n ??= await rollDie(20);
   const scare = scareList(table, biome)[n - 1];
   const level = party.reduce((s, a) => s + a.level, 0) / party.length;
-  const env = { level, rank: spellRank(level), dc: levelDC(level), inCombat: !!combat, scene, table, biome };
+  const env = { level, rank: spellRank(level), dc: levelDC(level), inCombat: !!combat, scene, table, biome, instance: foundry.utils.randomID() };
 
   let targets = [];
   let extra = "";
@@ -101,18 +106,22 @@ export async function triggerScare(party, scene, reason = "", { force = false, t
         img: "icons/svg/hazard.svg",
         rules,
         desc: `<p>Бросьте проверку из карточки Испуга. Штраф Ужаса: −${Math.max(0, dv - 1)}.</p>`,
-        flags: scareFlags({ heartScarePending: scare.id, heartScareDc: env.dc, heartScareEnv: { level, rank: env.rank, table, biome } }),
+        flags: scareFlags({ heartScarePending: scare.id, heartScareInstance: env.instance, heartScareDc: env.dc, heartScareEnv: { level, rank: env.rank, table, biome } }),
       }));
     }
   }
-  await say(scareCard(scare, table, n, env, targets, extra));
+  await say(scareCard(scare, table, n, env, targets, extra), { flags: {
+    [ID]: { scare: { id: scare.id, instance: env.instance, name: scare.name, statistic: scare.check, dc: env.dc, targets: targets.map((a) => a.uuid) } },
+    ...targetHelperFlags(targets, scene, scare.check, env.dc, [TAG.scare, `${TAG.scare}:${scare.id}`, `${INSTANCE}:${env.instance}`]),
+  } });
 }
 
 // Итог проверки Испуга
 export async function resolveScareRoll(ctx, roller, nat) {
   const tag = (ctx.options ?? []).find((o) => o.startsWith(`${TAG.scare}:`));
   const id = tag?.slice(TAG.scare.length + 1);
-  const pending = roller.items.find((i) => i.getFlag("world", "heartScarePending") === id);
+  const instance = (ctx.options ?? []).find((o) => o.startsWith(`${INSTANCE}:`))?.slice(INSTANCE.length + 1);
+  const pending = roller.items.find((i) => i.getFlag("world", "heartScarePending") === id && (!instance || i.getFlag('world', 'heartScareInstance') === instance));
   if (!pending) return;
   const envFlag = pending.getFlag("world", "heartScareEnv") ?? {};
   const scare = findScare(id, envFlag.biome);
@@ -157,9 +166,9 @@ export async function resolveEscape(ctx, roller, nat) {
 }
 
 // ---------- проверка Ужаса (конец раунда / 10 минут исследования) ----------
-export async function dreadCheck(dcParty, scene, label) {
-  const party = uniq(dcParty);
-  if (!party.length) return;
+export async function dreadCheck(dcParty, scene, label, { count = 1 } = {}) {
+  const party = uniq(dcParty).filter((a) => dreadValue(a) > 0);
+  if (!party.length || party.every((a) => dreadValue(a) <= 1)) return;
   const left = scareCooldownLeft();
   if (left) {
     await whisperGM(`<p><b>Проверка Ужаса</b> · ${label} — пропущена: Испуг на перезарядке, ещё ${left} р.</p>`);
@@ -167,6 +176,18 @@ export async function dreadCheck(dcParty, scene, label) {
   }
   const total = party.reduce((s, a) => s + dreadValue(a), 0);
   const dc = 1 + total;
+  if (count > 1) {
+    const rolls = [];
+    for (let i = 0; i < count; i++) rolls.push(await new Roll("1d20").evaluate());
+    const failures = rolls.filter((r) => r.total < dc).length;
+    await ChatMessage.create({
+      whisper: gmIds(), rolls,
+      flavor: `<p><strong>Проверки Ужаса</strong> · ${label}<br>DC ${dc} = 1 + сумма Ужаса партии (${party.map((a) => `${foundry.utils.escapeHTML(a.name)} ${dreadValue(a)}`).join(", ")})</p>`,
+      content: `<div class="hof-card"><ol>${rolls.map((r) => `<li>d20 = ${r.total} — ${r.total < dc ? '<strong>Испуг!</strong>' : 'пока тихо'}</li>`).join('')}</ol><p>Всего проверок: ${count}. Испугов: ${failures}.</p></div>`,
+    });
+    for (let i = 0; i < failures; i++) await triggerScare(partyInZone(scene), scene, `${label}, Испуг ${i + 1} из ${failures}`);
+    return;
+  }
   const r = await new Roll("1d20").evaluate();
   const fail = r.total < dc;
   const flavor =
@@ -193,10 +214,8 @@ export async function removeOwnScares(actor) {
 }
 
 export async function endScares(scene) {
-  const actors = uniq([
-    ...(scene?.tokens ?? []).map((t) => t.actor),
-    ...game.actors.filter((a) => a.type === "character"),
-  ]);
+  // Linked tokens share their actor; clean it once, and only if present here.
+  const actors = uniq((scene?.tokens ?? []).map((t) => t.actor));
   let removed = 0;
   for (const a of actors) removed += await removeOwnScares(a);
   removed += await dismissSummons(scene);

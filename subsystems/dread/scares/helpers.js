@@ -33,9 +33,11 @@ export const rollTwiceWorse = (selectors, once) => ({
 export async function trapped(actor, name, { slug = "grabbed", dc, img = "icons/svg/net.svg", desc = "" }) {
   const key = foundry.utils.randomID();
   await fx(actor, name, { img, conds: [[slug]], desc: `${desc} Высвободиться: ${escapeButtons(key, dc)}`, flags: { heartEscape: { key, dc } } });
-  return `высвободиться (DC ${dc}): ${escapeButtons(key, dc)}`;
+  return `высвободиться (DC ${dc}): ${escapeButtons(key, dc, actor)}`;
 }
-export const escapeButtons = (key, dc) =>
+export const escapeButtons = (key, dc, actor = null) => actor
+  ? [['athletics', 'Атлетика'], ['acrobatics', 'Акробатика'], ['unarmed', 'Безоружная атака']].map(([statistic, label]) => `<button class="hof-button" data-hof-action="scare-escape" data-actor="${actor.uuid}" data-escape="${key}" data-statistic="${statistic}">Высвободиться: ${label} (DC ${dc})</button>`).join('')
+  :
   `@Check[athletics|dc:${dc}|name:Высвободиться|options:${TAG.escape},${TAG.escape}:${key},action:escape] ` +
   `@Check[acrobatics|dc:${dc}|name:Высвободиться|options:${TAG.escape},${TAG.escape}:${key},action:escape]`;
 

@@ -1,7 +1,20 @@
 // Работа с RollTable: найти по префиксу имени, вытянуть результат без возврата, взять следующий по номеру.
 // Тянем сами, а не через table.draw(): так бросок не попадает в чат и не зависит от версии ядра.
 
-import { BIOME_ALIASES } from "./data.js";
+import { BIOME_ALIASES, BIOMES, BIOME_TYPES, DAY_SLOTS, DAY_TYPES } from "./data.js";
+
+export async function resetEventTables() {
+  if (!game.user.isGM) return;
+  const prefixes = [
+    ...Object.keys(BIOMES).flatMap(b => BIOME_TYPES.map(t => `${b}-${t.letter}`)),
+    ...DAY_SLOTS.flatMap(s => DAY_TYPES.map(t => `${s.key}-${t.letter}`)),
+  ];
+  const tables = new Map(prefixes.map(p => findTable(p)).filter(Boolean).map(t => [t.id, t]));
+  for (const table of tables.values()) {
+    const updates = [...table.results].filter(r => r.drawn).map(r => ({ _id: r.id, drawn: false }));
+    if (updates.length) await table.updateEmbeddedDocuments('TableResult', updates);
+  }
+}
 
 const rnd = (n) => Math.floor((CONFIG.Dice?.randomUniform?.() ?? Math.random()) * n);
 export const d = (faces) => rnd(faces) + 1;
@@ -34,10 +47,15 @@ export function describe(result) {
 
 const mark = (table, id, drawn) => table.updateEmbeddedDocuments("TableResult", [{ _id: id, drawn }]);
 
-// Случайный из невыпавших. null — таблица исчерпана.
+// Без повторов до конца колоды. Затем новый круг только этой таблицы.
 export async function drawFrom(table) {
-  const free = sorted(table).filter((r) => !r.drawn);
-  if (!free.length) return null;
+  const all = sorted(table);
+  if (!all.length) return null;
+  let free = all.filter((r) => !r.drawn);
+  if (!free.length) {
+    await table.updateEmbeddedDocuments("TableResult", all.map(r => ({ _id: r.id, drawn: false })));
+    free = all;
+  }
   const result = free[rnd(free.length)];
   await mark(table, result.id, true);
   return result;

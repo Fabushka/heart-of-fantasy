@@ -36,3 +36,19 @@
 .hof-clock-due .hof-clock-state { opacity: 1; font-weight: 700; color: #c9a227; }
 .hof-clock-buttons { display: flex; gap: 4px; }
 .hof-clock-buttons button { flex: 1; height: auto; padding: 3px 4px; line-height: 1.25; white-space: normal; }
+
+.hof-hex-clock .hof-clock { gap: 12px; }
+.hof-hex-clock .hof-clock-buttons { flex-wrap: wrap; }
+.hof-hex-clock .hof-clock-buttons button { min-height: 36px; padding: 7px; }
+.hof-hex-position { padding: 10px; border: 1px solid var(--color-border-light-primary, #777); border-radius: 6px; }
+.hof-help { font-size: 12px; opacity: .8; margin: 6px 0; line-height: 1.4; }
+.hof-primary { background: #376947 !important; color: white !important; border-color: #83a58b !important; }
+.hof-hex-clock details, .hof-hex-editor details { padding: 6px 0; }
+.hof-hex-clock summary, .hof-hex-editor summary { cursor: pointer; }
+.hof-story-row { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+.hof-story-row > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.hof-story-row button { height: auto; white-space: normal; }
+.hof-hex-editor .window-content { padding: 12px; overflow-y: auto; }
+.hof-hex-editor label { display: block; margin: 8px 0; }
+.hof-hex-editor select, .hof-hex-editor input[type="number"] { width: 100%; }
+.hof-hex-editor .hof-clock-buttons { margin: 8px 0; }

@@ -5,7 +5,8 @@ import { ID } from "../../core/settings.js";
 import { BIOMES, QUEUE, slotLabel } from "./data.js";
 
 const KEY = "hexState";
-const EMPTY = () => ({ day: 0, queueIndex: 0, hold: false, today: null, hexes: {}, log: [] });
+const EMPTY = () => ({ day: 0, queueIndex: 0, hold: false, today: null, current: null, stories: {}, hexes: {}, log: [] });
+let journalWrite = Promise.resolve();
 
 export function registerHexState() {
   game.settings.register(ID, KEY, { scope: "world", config: false, type: Object, default: EMPTY() });
@@ -13,17 +14,35 @@ export function registerHexState() {
 
 export const getState = () => foundry.utils.mergeObject(EMPTY(), foundry.utils.deepClone(game.settings.get(ID, KEY) ?? {}));
 
-export async function saveState(st) {
+export async function saveState(st, { createJournal = true } = {}) {
   await game.settings.set(ID, KEY, st);
   Hooks.callAll(`${ID}.hexState`, st);
-  try {
-    await writeJournal(st);
-  } catch (err) {
-    console.warn(`${ID} | журнал похода не обновился`, err);
-  }
+  await syncJournal({ create: createJournal });
 }
 
-export const resetState = () => saveState(EMPTY());
+// Не создаём пустой журнал заново, если ГМ уже удалил его.
+export const resetState = () => saveState(EMPTY(), { createJournal: false });
+
+export async function clearJournal() {
+  if (!game.user.isGM) return false;
+  const st = getState();
+  st.log = [];
+  for (const hex of Object.values(st.hexes)) hex.events = [];
+  await saveState(st, { createJournal: false });
+  return true;
+}
+
+export function syncJournal({ create = true } = {}) {
+  if (!game.user.isGM) return Promise.resolve(false);
+  // Пишет ГМ, выполнивший действие: saveState не является сетевым хуком.
+  // Очередь не даёт медленной старой записи затереть последующий сброс.
+  journalWrite = journalWrite.then(() => writeJournal(getState(), { create })).then(() => true).catch((err) => {
+    console.warn(`${ID} | журнал похода не обновился`, err);
+    ui.notifications.warn("Поход сохранён, но журнал не обновился. Следующее действие повторит обновление.");
+    return false;
+  });
+  return journalWrite;
+}
 
 export function logLine(st, text) {
   st.log.push({ day: st.day, text });
@@ -57,7 +76,7 @@ function journalHtml(st) {
   else {
     html += `<table><tr><th>Гекс</th><th>Биом</th><th>День</th><th>Входов</th><th>Что было</th></tr>`;
     for (const [coord, h] of hexes) {
-      html += `<tr><td>${esc(coord)}</td><td>${esc(BIOMES[h.biome] ?? "—")}</td><td>${h.day}</td><td>${h.visits}</td><td>${(h.events ?? []).map(esc).join("<br>")}</td></tr>`;
+      html += `<tr><td>${esc(coord)}${h.researched ? " · исследован" : ""}</td><td>${esc(BIOMES[h.biome] ?? "—")}</td><td>${h.day}</td><td>${h.visits}</td><td>${(h.events ?? []).map(esc).join("<br>")}</td></tr>`;
     }
     html += `</table>`;
   }
@@ -68,19 +87,24 @@ function journalHtml(st) {
   return html;
 }
 
-async function writeJournal(st) {
-  if (game.user !== game.users.activeGM) return;
-  let entry = game.journal.find((j) => j.getFlag(ID, "hexLog"));
+async function writeJournal(st, { create }) {
+  const entries = game.journal.filter((j) => j.getFlag(ID, "hexLog"));
   const content = journalHtml(st);
-  if (!entry) {
+  const pageData = () => ({ name: "Глава 2", type: "text", flags: { [ID]: { hexLog: true } }, text: { content, format: 1 } });
+  if (!entries.length) {
+    if (!create) return;
     await getDocumentClass("JournalEntry").create({
       name: "Журнал похода",
       flags: { [ID]: { hexLog: true } },
-      pages: [{ name: "Глава 2", type: "text", text: { content, format: 1 } }],
+      pages: [pageData()],
     });
     return;
   }
-  const page = entry.pages.contents[0];
-  if (page) await page.update({ "text.content": content });
-  else await entry.createEmbeddedDocuments("JournalEntryPage", [{ name: "Глава 2", type: "text", text: { content, format: 1 } }]);
+  for (const entry of entries) {
+    // Учитываем старые журналы без флага страницы и перестановку страниц ГМ.
+    const pages = entry.pages.contents.filter((p) => p.type === "text" && (p.getFlag(ID, "hexLog") || p.name === "Глава 2"));
+    if (pages.length) {
+      for (const page of pages) await page.update({ "text.content": content, "text.format": 1, [`flags.${ID}.hexLog`]: true });
+    } else await entry.createEmbeddedDocuments("JournalEntryPage", [pageData()]);
+  }
 }

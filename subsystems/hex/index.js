@@ -3,10 +3,14 @@
 import { apiCall } from "../../core/macros.js";
 import { registerSetting, setting } from "../../core/settings.js";
 import { registerHexState, getState, resetState } from "./state.js";
-import { panel, newDay, enterHex, playToday, toggleHold, tableStatus, registerHexActions } from "./panel.js";
+import { newDay, enterHex, playToday, toggleHold, tableStatus, registerHexActions } from "./panel.js";
 import { openClock, startClock } from "./clock.js";
+import { openEditor } from "./editor.js";
+import { exclusively, transition, research, undoTransition } from "./journey.js";
 
-const core = { panel, newDay, enterHex, playToday };
+import { registerJourneySync, startJourneySync } from './sync.js';
+
+const core = { newDay, enterHex, playToday };
 
 export default {
   id: "hex",
@@ -22,27 +26,33 @@ export default {
     });
     registerSetting("hexClockAuto", {
       name: "Гекс-исследование: открывать окно похода при входе",
-      hint: "Окно с днём, временем, фазой дня и событием дня. Видит только ГМ.",
+      hint: "Автоматически открывать окно мастеру. Игроки открывают «Поход» сами и видят только общую информацию.",
       type: Boolean,
       default: true,
     });
     registerHexState();
+    registerJourneySync();
     registerHexActions();
   },
 
   enabled: () => setting("hexEnabled"),
 
   async start() {
+    await startJourneySync();
     startClock(core, setting("hexClockAuto"));
   },
 
   macros: [
-    { key: "hex-panel", name: "Гекс — пульт", img: "icons/svg/mountain.svg", command: `${apiCall("hex.panel")}();`, players: false },
+    { key: "hex-expedition", name: "Поход", img: "icons/svg/mountain.svg", command: `${apiCall("hex.clock")}();`, players: true },
+    { key: "hex-panel", name: "Гекс — пульт", img: "icons/svg/mountain.svg", command: `${apiCall("hex.clock")}();`, players: false },
     { key: "hex-clock", name: "Гекс — окно похода", img: "icons/svg/clockwork.svg", command: `${apiCall("hex.clock")}();`, players: false },
-    { key: "hex-enter", name: "Гекс — вошли в гекс", img: "icons/svg/direction.svg", command: `${apiCall("hex.enterHex")}();`, players: false },
-    { key: "hex-day", name: "Гекс — новый день", img: "icons/svg/sun.svg", command: `${apiCall("hex.newDay")}();`, players: false },
+    { key: "hex-enter", name: "Гекс — вошли в гекс", img: "icons/svg/direction.svg", command: `${apiCall("hex.clock")}();`, players: false },
+    { key: "hex-day", name: "Гекс — новый день", img: "icons/svg/sun.svg", command: `${apiCall("hex.clock")}();`, players: false },
+    { key: "hex-map", name: "Гекс — разметка карты", img: "icons/svg/map.svg", command: `${apiCall("hex.clock")}();`, players: false },
   ],
 
   // game.modules.get("heart-of-fantasy").api.hex
-  api: { panel, newDay, enterHex, playToday, toggleHold, tableStatus, getState, resetState, clock: () => openClock(core) },
+  api: { panel: () => openClock(core), newDay: () => exclusively(newDay), enterHex: options => exclusively(() => enterHex(options)), playToday: () => exclusively(playToday),
+    toggleHold: value => exclusively(() => toggleHold(value)), tableStatus, getState, resetState: () => exclusively(resetState), clock: () => openClock(core),
+    map: openEditor, travel: terrain => exclusively(() => transition(terrain)), research: () => exclusively(research), undo: () => exclusively(undoTransition) },
 };

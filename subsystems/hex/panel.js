@@ -4,10 +4,14 @@ import { gmIds } from "../../core/pf2e.js";
 import { registerChatAction } from "../../core/chat.js";
 import {
   BIOMES, BIOME_TYPES, DAY_SLOTS, DAY_TYPES, QUEUE,
-  normCoord, aureoleAt, storyAt, slotLabel,
+  normCoord, slotLabel,
 } from "./data.js";
 import { d, findTable, describe, drawFrom, nextByNumber, freeCount } from "./tables.js";
-import { getState, saveState, resetState, logLine, nextQueued, queueDue, todayText } from "./state.js";
+import { getState, saveState, logLine, nextQueued, queueDue, todayText } from "./state.js";
+import { cellData, tokenCoord, findJournal, storyKey } from "./region.js";
+import { AUREOLES } from "./data.js";
+import { pauseFatigue } from "./fatigue.js";
+import { publishEvent } from "./publish.js";
 
 const DialogV2 = () => foundry.applications.api.DialogV2;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -38,19 +42,11 @@ const choose = (title, content, buttons) =>
   DialogV2().wait({ window: { title }, content, buttons: buttons.map(([action, label], i) => ({ action, label, default: i === 0 })), rejectClose: false });
 
 // Запись журнала с кодом в названии («ВНЕ-03 …», «Г-17 …»): сам журнал или его страница.
-function findDoc(code) {
-  const c = code.toUpperCase();
-  for (const j of game.journal) {
-    if (j.name.toUpperCase().includes(c)) return j.uuid;
-    const page = j.pages.find((p) => p.name.toUpperCase().startsWith(c));
-    if (page) return page.uuid;
-  }
-  return null;
-}
+const findDoc = findJournal;
 
 // Кнопка под вытянутой записью: условие не выполнено — следующая по номеру.
 const nextButton = (tableId, resultId, scope) =>
-  `<p><button type="button" class="hof-button" data-hof-action="hex-next" data-gm-only data-table="${tableId}" data-result="${resultId}" data-scope="${scope}">Условие не выполнено — следующая по номеру</button></p>`;
+  `<p><button type="button" class="hof-button" data-hof-action="hex-next" data-gm-only data-table="${tableId}" data-result="${resultId}" data-scope="${scope}" title="Решение мастера: вернуть эту запись в таблицу и взять следующую неиспользованную по номеру.">Не подходит — заменить</button><button type="button" class="hof-button" data-hof-action="hex-publish" data-gm-only data-table="${tableId}" data-result="${resultId}" data-scope="${scope}">Разыграть событие</button></p>`;
 
 function resultBody(result, table, scope) {
   const r = describe(result);
@@ -86,52 +82,64 @@ async function rollDayEvent(st) {
   await card(`День ${st.day}`, `событие дня · ${head}`, resultBody(result, table, "day"));
 }
 
-export async function newDay() {
+export async function newDay({ days = 1, automatic = false, clockStart } = {}) {
+  if (!game.user.isGM) return false;
   const st = getState();
+  if (st.hold) {
+    st.day += days;
+    if (Number.isFinite(clockStart)) st.clockDayStart = clockStart;
+    logLine(st, "Новый день в подземелье: события не бросаются, очередь сохранена.");
+    await saveState(st);
+    return true;
+  }
+  if (Number.isFinite(clockStart)) st.clockDayStart = clockStart;
   const prev = st.today;
-  if (prev && !prev.done && prev.kind === "day") {
-    const what = await choose("Вчерашнее событие не сыграно",
+  if (prev && !prev.done && (automatic || prev.kind === "day")) {
+    const what = prev.kind === "vne" && automatic ? "carry" : await choose("Вчерашнее событие не сыграно",
       `<p>День ${st.day}: <b>${esc(todayText(st))}</b>.</p><p>Перенести его на новый день или сбросить?</p>`,
       [["carry", "Перенести"], ["drop", "Сбросить"], ["cancel", "Отмена"]]);
-    if (!what || what === "cancel") return;
+    if (!what || what === "cancel") return false;
     if (what === "carry") {
-      st.day += 1;
+      st.day += days;
       st.today = { ...prev, day: st.day };
       logLine(st, `Событие дня перенесено со вчера: ${prev.label}.`);
       await saveState(st);
       await card(`День ${st.day}`, "событие дня перенесено", `<p>${link(prev.uuid, prev.label)} — ${slotLabel(prev.slot)}.</p>`);
-      return;
+      return true;
     }
     logLine(st, `Событие дня сброшено: ${prev.label}.`);
   }
-  st.day += 1;
+  st.day += days;
   st.today = null;
 
   if (queueDue(st)) {
     const q = nextQueued(st);
     const what = await choose(`День ${st.day}: внеочередное`,
-      `<p>По очереди идёт <b>${q.id} · ${esc(q.name)}</b> (${slotLabel(q.slot)}).</p><p><b>Условие:</b> ${esc(q.gate)}</p><p>Если условие сегодня невыполнимо, событие остаётся в очереди, а день получает обычный бросок.</p>`,
+      `<p>По очереди идёт <b>${q.id} · ${esc(q.name)}</b> (${slotLabel(q.slot)}).</p><p><b>Условие:</b> ${esc(q.gate)}</p>`,
       [["play", "Ставлю на сегодня"], ["skip", "Условие не выполнено"], ["cancel", "Отмена"]]);
-    if (!what || what === "cancel") return;
+    if (!what || what === "cancel") return false;
     if (what === "play") {
       const uuid = findDoc(q.id);
       st.today = { day: st.day, kind: "vne", slot: q.slot, label: `${q.id} · ${q.name}`, uuid, queueId: q.id, done: false };
       logLine(st, `Внеочередное на сегодня: ${q.id} ${q.name}, ${slotLabel(q.slot)}.`);
       await saveState(st);
       await card(`День ${st.day}`, `внеочередное · ${slotLabel(q.slot)}`,
-        `<p>${link(uuid, `${q.id} · ${q.name}`)}</p><p><b>Условие:</b> ${esc(q.gate)}</p>${uuid ? "" : `<p><i>Журнала с «${q.id}» в названии в мире нет.</i></p>`}<p class="hof-muted">Очередь сдвинется, когда отметишь событие сыгранным.</p>`);
-      return;
+        `<p>${link(uuid, `${q.id} · ${q.name}`)}</p><p><b>Условие:</b> ${esc(q.gate)}</p>${uuid ? "" : `<p><i>Журнала с «${q.id}» в названии в мире нет.</i></p>`}`);
+      return true;
     }
     logLine(st, `${q.id} остаётся в очереди: условие не выполнено.`);
   }
   await rollDayEvent(st);
   await saveState(st);
+  return true;
 }
 
 // ---------- Событие дня ----------
 
 export async function playToday() {
+  if (!game.user.isGM) return false;
   const st = getState();
+  if (st.hold) return ui.notifications.warn("Партия в подземелье: события похода приостановлены.");
   const t = st.today;
   if (!t) return ui.notifications.warn("Пульт: событие дня не назначено. Нажми «Новый день».");
   if (t.done) return ui.notifications.info("Пульт: событие дня уже отмечено сыгранным.");
@@ -142,9 +150,11 @@ export async function playToday() {
   ui.notifications.info(`Пульт: «${t.label}» сыграно.`);
 }
 
-export async function toggleHold() {
+export async function toggleHold(value) {
+  if (!game.user.isGM) return false;
   const st = getState();
-  st.hold = !st.hold;
+  st.hold = typeof value === "boolean" ? value : !st.hold;
+  pauseFatigue(st, st.hold);
   logLine(st, st.hold ? "Событие дня придержано (партия в подземелье)." : "Событие дня отпущено.");
   await saveState(st);
   ui.notifications.info(st.hold ? "Пульт: событие дня придержано до выхода." : "Пульт: событие дня снова в игре.");
@@ -152,23 +162,32 @@ export async function toggleHold() {
 
 // ---------- Вошли в гекс ----------
 
-export async function enterHex() {
+export async function enterHex(request = null) {
+  if (!game.user.isGM) return false;
   const st = getState();
+  if (st.hold) { ui.notifications.warn("Партия в подземелье. Снимите галочку «В подземелье»."); return false; }
+  const automatic = tokenCoord();
   const biomeOptions = [["auto", "по сюжетному гексу"], ["none", "без биомного броска"], ...Object.entries(BIOMES)];
-  const form = await ask("Вошли в гекс",
-    `<div class="form-group"><label>Координата</label><input type="text" name="coord" placeholder="например C10" autofocus></div>` +
+  const form = request ?? await ask("Вошли в гекс",
+    `<div class="form-group"><label>Координата</label><input type="text" name="coord" value="${esc(automatic ?? "")}" placeholder="например C10" autofocus></div>` +
     `<div class="form-group"><label>Биом</label>${select("biome", biomeOptions, "auto")}</div>` +
-    `<div class="form-group"><label>Бросить биомное, даже если гекс уже посещён</label><input type="checkbox" name="force"></div>`,
+    `<div class="form-group"><label>Повторно бросить событие, оставаясь в текущем гексе</label><input type="checkbox" name="force"></div>`,
     (el) => ({ coord: el.coord.value, biome: el.biome.value, force: el.force.checked }));
-  if (!form || form === "cancel") return;
+  if (!form || form === "cancel") return false;
 
   const coord = normCoord(form.coord);
   if (coord === null) return ui.notifications.warn("Пульт: координата не распознана. Нужна буква A–H и номер, например C10.");
-  const story = coord ? storyAt(coord) : [];
-  const aura = coord ? aureoleAt(coord) : null;
+  if (coord && st.current?.coord === coord && st.current?.sceneId === globalThis.canvas?.scene?.id && !form.force) {
+    ui.notifications.info("Этот вход уже учтён. При возвращении из другого гекса будет новое биомное событие.");
+    return false;
+  }
+  const cell = cellData(coord);
+  const story = coord ? cell.stories : [];
+  const auras = AUREOLES.filter(a => cell.auras.includes(a.id));
+  const aura = auras.find(a => a.safe);
   let biome = form.biome;
-  if (biome === "auto") biome = story[0]?.biome ?? null;
-  if (form.biome === "auto" && !biome && !(story.length && story[0].biome === null)) {
+  if (biome === "auto" || biome === undefined) biome = cell.biome;
+  if (biome === undefined) {
     return ui.notifications.warn("Пульт: для этого гекса биом не известен, выбери его в списке.");
   }
   if (biome === "none") biome = null;
@@ -177,19 +196,19 @@ export async function enterHex() {
   const events = [];
   let body = "";
   let rolled = false; // биомное считается брошенным, только если запись действительно вытянута
+  let biomeResult = null;
 
-  if (aura) {
+  for (const aura of auras) {
     body += `<p><b>${aura.id} · ${esc(aura.name)}</b> (вокруг ${aura.center})</p><blockquote>${esc(aura.text)}</blockquote><p class="hof-muted">${esc(aura.hint)}</p>`;
     events.push(`ореол ${aura.id}`);
   }
   for (const s of story) {
-    const uuid = findDoc(s.id);
-    body += `<p><b>Сюжетный гекс:</b> ${link(uuid, `${s.id} · ${s.name}`)}${uuid ? "" : " <i>(журнала нет)</i>"}</p>`;
+    const uuid = s.uuid || findDoc(s.id);
+    body += `<p><b>Сюжетный гекс:</b> ${link(uuid, `${s.id ?? ""} · ${s.name}`)}${uuid ? "" : " <i>(журнала нет)</i>"}${st.stories[storyKey(s)] ? " · уже сыграно" : ""}</p>`;
     events.push(`${s.id} ${s.name}`);
   }
 
   if (!biome) body += `<p><i>Биомного броска нет.</i></p>`;
-  else if (seen?.rolled && !form.force) body += `<p><i>Гекс уже посещён в день ${seen.day}: биомное не бросается.</i></p>`;
   else {
     const type = aura?.safe ? BIOME_TYPES[3] : BIOME_TYPES[d(4) - 1];
     const prefix = `${biome}-${type.letter}`;
@@ -198,10 +217,11 @@ export async function enterHex() {
     if (!table) body += `<p><i>Таблицы «${prefix}» в мире нет.</i></p>`;
     else {
       const result = await drawFrom(table);
-      if (!result) body += `<p><i>Таблица «${esc(table.name)}» исчерпана. Выбери запись рукой или сбрось таблицу.</i></p>`;
+      if (!result) body += `<p><i>В таблице «${esc(table.name)}» нет записей.</i></p>`;
       else {
         body += resultBody(result, table, "hex");
         events.push(describe(result).name);
+        biomeResult = { tableId: table.id, resultId: result.id };
         rolled = true;
       }
     }
@@ -214,21 +234,32 @@ export async function enterHex() {
 
   if (coord) {
     st.hexes[coord] = {
+      ...seen,
       biome: biome ?? seen?.biome ?? null,
       day: seen?.day ?? st.day,
       visits: (seen?.visits ?? 0) + 1,
       rolled: rolled || !!seen?.rolled,
       events: [...(seen?.events ?? []), ...events],
     };
+    st.current = { sceneId: globalThis.canvas?.scene?.id ?? null, coord };
   }
+  st.lastEntry = { coord, body, biomeResult };
   logLine(st, `Гекс ${coord || "без координаты"}: ${events.join("; ") || "без событий"}.`);
   await saveState(st);
   await card(coord ? `Гекс ${coord}` : "Гекс", `день ${st.day} · порядок: ореол → сюжетное → биомное`, body);
+  return true;
 }
 
 // ---------- Следующая по номеру ----------
 
-async function onNext({ data }) {
+export async function onNext({ data }) {
+  if (!game.user.isGM || getState().hold) return false;
+  const current = getState();
+  const selected = data.scope === "day" ? current.today : current.lastEntry?.biomeResult;
+  if (selected?.tableId !== data.table || selected?.resultId !== data.result) {
+    ui.notifications.warn("Эта карточка уже не актуальна. Используйте последнее событие."); return false;
+  }
+  if (selected.publishedMessageId) { ui.notifications.warn("Событие уже опубликовано для игроков; замена недоступна."); return false; }
   const table = game.tables.get(data.table);
   if (!table) throw new Error("таблица не найдена");
   const result = await nextByNumber(table, data.result);
@@ -241,7 +272,11 @@ async function onNext({ data }) {
   if (data.scope === "day" && st.today?.resultId === data.result) {
     st.today = { ...st.today, label: r.name, uuid: r.uuid, resultId: result.id };
   }
-  logLine(st, `Условие не выполнено, взята следующая: ${r.name}.`);
+  if (data.scope === "hex") {
+    st.lastEntry.biomeResult = { tableId: table.id, resultId: result.id };
+    st.lastEntry.body += `<hr><p><b>Замена биомного:</b> ${link(r.uuid, r.name)}</p>${r.desc}`;
+  }
+  logLine(st, `Мастер заменил неподходящее событие: ${r.name}.`);
   await saveState(st);
   await card("Замена", "следующая по номеру", resultBody(result, table, data.scope));
   return true;
@@ -260,44 +295,21 @@ export async function tableStatus() {
   await card("Таблицы", "свободных записей", `<table><tr><th>Таблица</th><th>Осталось</th></tr>${rows.join("")}</table>`);
 }
 
-// ---------- Пульт ----------
-
-const ACTIONS = [
-  ["enter", "Вошли в гекс"],
-  ["day", "Новый день"],
-  ["played", "Событие дня сыграно"],
-  ["hold", "Придержать или отпустить событие дня (подземелье)"],
-  ["tables", "Статус таблиц"],
-  ["reset", "Сбросить поход (день, очередь, гексы)"],
-];
-
-export async function panel() {
-  if (!game.user.isGM) return ui.notifications.warn("Пульт: только для ГМ.");
-  const st = getState();
-  const q = nextQueued(st);
-  const action = await ask("Гекс-исследование",
-    `<p><b>День ${st.day}.</b> Событие дня: ${esc(todayText(st))}</p>` +
-    `<p><b>Очередь:</b> ${q ? `${q.id} · ${esc(q.name)}` : "пуста"} · <b>гексов пройдено:</b> ${Object.keys(st.hexes).length}</p>` +
-    `<div class="form-group">${select("action", ACTIONS, "enter")}</div>`,
-    (el) => el.action.value);
-  if (!action || action === "cancel") return;
-  switch (action) {
-    case "enter": return enterHex();
-    case "day": return newDay();
-    case "played": return playToday();
-    case "hold": return toggleHold();
-    case "tables": return tableStatus();
-    case "reset": {
-      const sure = await choose("Сбросить поход", "<p>День, очередь внеочередных и список гексов обнулятся. Таблицы не трогаются: их сбрасывает кнопка Reset Results в самой таблице.</p>", [["cancel", "Отмена"], ["yes", "Сбросить"]]);
-      if (sure === "yes") {
-        await resetState();
-        ui.notifications.info("Пульт: поход сброшен.");
-      }
-      return;
-    }
-  }
+export function registerHexActions() {
+  registerChatAction("hex-publish", async context => {
+    const { exclusively } = await import("./journey.js");
+    return exclusively(() => publishEvent(context));
+  });
+  registerChatAction("hex-next", async context => {
+    const { exclusively } = await import("./journey.js");
+    return exclusively(() => onNext(context));
+  });
 }
 
-export function registerHexActions() {
-  registerChatAction("hex-next", onNext);
+export async function markStory(key) {
+  if (!game.user.isGM) return;
+  const st = getState();
+  if (st.stories[key]) delete st.stories[key]; else st.stories[key] = { day: st.day };
+  logLine(st, `${key}: ${st.stories[key] ? "сюжетное сыграно" : "отметка снята"}.`);
+  await saveState(st);
 }

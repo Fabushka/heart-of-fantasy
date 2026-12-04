@@ -1,5 +1,5 @@
 // Рост Ужаса и разбор бросков в чате.
-import { DEGREE_RU, levelDC, whisperGM, sceneOf } from "../../core/pf2e.js";
+import { DEGREES, DEGREE_RU, levelDC, whisperGM, sceneOf } from "../../core/pf2e.js";
 import { S } from "./settings.js";
 import { MAX_DREAD, TAG, getDread, dreadValue, isPC, isEnemy, partyInZone, setDread } from "./state.js";
 import { meltdown, isImmune, sweepExpiredImmunity } from "./meltdown.js";
@@ -7,6 +7,7 @@ import {
   effectiveDegree, triggerScare, resolveScareRoll, resolveEscape, dreadCheck, checkScareEnd,
 } from "./scares/engine.js";
 import { resolveAffliction } from "./scares/afflictions.js";
+import { captureResult, replaceResult, saveResult, serialResult, findResult } from "./results.js";
 
 const CHECK_TYPES = new Set([
   "attack-roll", "check", "counteract-check", "flat-check",
@@ -31,10 +32,11 @@ async function addDread(actor, tick = null) {
   return { from, to };
 }
 
-export async function applyDread(actors, trigger, tick) {
+export async function applyDread(actors, trigger, tick, pending = null) {
   const lines = [];
   const breaking = [];
   for (const a of actors) {
+    if (getDread(a)?.getFlag("world", "dreadPending")) continue;
     const res = await addDread(a, tick);
     if (!res) continue;
     const atMax = res.to >= MAX_DREAD;
@@ -48,7 +50,12 @@ export async function applyDread(actors, trigger, tick) {
       content: `<div class="hof-card hof-result hof-growth"><p><i>${trigger}. Страх расползается.</i></p><p>${lines.join("<br>")}</p></div>`,
     });
   }
-  for (const a of breaking) await meltdown(a);
+  for (const a of breaking) {
+    if (pending) {
+      await getDread(a).setFlag("world", "dreadPending", pending.key);
+      pending.actors.push(a);
+    } else await meltdown(a);
+  }
 }
 
 // ---------- Подавить ужас / Предотвратить панику ----------
@@ -84,15 +91,78 @@ async function remindRange(ctx, roller, nat) {
 }
 
 // ---------- сообщения в чате ----------
-export async function onMessage(message) {
+export function onMessage(message) {
+  if (game.users.activeGM !== game.user || !CHECK_TYPES.has(message.flags?.pf2e?.context?.type)) return;
+  return serialResult(() => handleMessage(message));
+}
+
+const specialCheck = (ctx) => (ctx.options ?? []).some((o) => [TAG.stifle, TAG.panic, TAG.scare, TAG.escape, TAG.affliction].includes(o));
+function relevantCheck(ctx, actor, scene) {
+  return specialCheck(ctx) || (isPC(actor) && !!getDread(actor)) || (isEnemy(actor) && partyInZone(scene).length > 0);
+}
+function mayChange(ctx, actor, nat) {
+  return specialCheck(ctx) || ctx.isReroll || ctx.outcome === 'criticalFailure' || (isEnemy(actor) && ctx.outcome === 'criticalSuccess') ||
+    (ctx.dc && ctx.outcome === ctx.unadjustedOutcome && nat > 1 && nat <= dreadValue(actor));
+}
+
+async function handleMessage(message) {
   if (game.users.activeGM !== game.user) return; // считает только один активный ГМ
-  const ctx = message.flags?.pf2e?.context;
+  const original = message.flags?.pf2e?.context;
+  const ctx = original ? { ...original } : null;
   if (!ctx || !CHECK_TYPES.has(ctx.type)) return;
 
   const d20 = message.rolls?.[0]?.dice?.find((d) => d.faces === 20);
   const nat = d20?.total; // при удаче/неудаче (2d20kh/kl) — оставленный кубик
   const roller = message.actor;
   if (!nat || !roller) return;
+
+  const key = ctx.hofDreadKey ?? message.id;
+  const previous = findResult(key, message);
+  const scene = game.scenes.get(message.speaker?.scene) ?? canvas.scene;
+  if (!previous && !relevantCheck(ctx, roller, scene)) return;
+  if (!ctx.isReroll && previous) return;
+  if (ctx.isReroll && !await replaceResult(key, message)) return;
+  const pending = { key, actors: [] };
+  const captured = mayChange(ctx, roller, nat) ? await captureResult(async () => {
+    await correctReroll(ctx, nat, message.rolls?.[0]?.total, roller);
+    await processCheck(message, ctx, roller, nat, pending);
+  }, { actors: [roller, ...partyInZone(scene)] }) : { changes: [], messages: [] };
+  await saveResult(key, captured, pending.actors, message);
+}
+
+// PF2e copies filtered degree adjustments from the original roll. Re-evaluate
+// only our own adjustment against the kept die; retain other PF2e adjustments.
+export function rerollDegree(ctx, nat, total, dread, dreadName = 'Ужас') {
+  if (!ctx.isReroll || !Number.isFinite(total) || !Number.isFinite(ctx.dc?.value)) return null;
+  const clamp = (v) => Math.max(0, Math.min(3, v));
+  const delta = total - ctx.dc.value;
+  let base = delta >= 10 ? 3 : delta >= 0 ? 2 : delta <= -10 ? 0 : 1;
+  base = clamp(base + (nat === 20 ? 1 : nat === 1 ? -1 : 0));
+  const adjustments = { ...(ctx.dosAdjustments ?? {}) };
+  for (const [key, value] of Object.entries(adjustments)) {
+    if (value.label === dreadName && value.amount === -1) delete adjustments[key];
+  }
+  if (dread > 1 && nat > 1 && nat <= dread && !adjustments.all) adjustments.all = { label: dreadName, amount: -1 };
+  let degree = base;
+  for (const key of ['all', ...DEGREES]) {
+    const adjustment = adjustments[key];
+    if (!adjustment?.amount || !adjustment.label || (key !== 'all' && key !== DEGREES[base])) continue;
+    if ((base === 3 && adjustment.amount === 1) || (base === 0 && adjustment.amount === -1)) continue;
+    degree = typeof adjustment.amount === 'number' ? clamp(base + adjustment.amount) : DEGREES.indexOf(adjustment.amount);
+    break;
+  }
+  return { outcome: DEGREES[degree], unadjustedOutcome: DEGREES[base], hofDegreeResolved: true };
+}
+
+async function correctReroll(ctx, nat, total, actor) {
+  const corrected = rerollDegree(ctx, nat, total, dreadValue(actor), getDread(actor)?.name);
+  if (!corrected) return;
+  if (corrected.outcome !== ctx.outcome) await whisperGM(`<p><b>Ужас: переброс ${actor.name}.</b> Скопированная корректировка старого броска больше не подходит. Последствия применены по степени «${DEGREE_RU[DEGREES.indexOf(corrected.outcome)]}».</p>`);
+  Object.assign(ctx, corrected);
+}
+
+// Common entry for ordinary checks and Target Helper saves.
+async function processCheck(message, ctx, roller, nat, pending) {
 
   const options = ctx.options ?? [];
   if (options.includes(TAG.stifle)) await resolveCalm(ctx, roller, nat, "stifle");
@@ -106,7 +176,6 @@ export async function onMessage(message) {
   } else await remindRange(ctx, roller, nat);
 
   // Рост Ужаса: итоговая степень успеха, а не натуральный кубик
-  if (ctx.isReroll) return; // переброс уже посчитан в исходном броске
   if (ctx.type === "flat-check" && !S.flatChecks()) return;
   let trigger = null;
   if (ctx.outcome === "criticalFailure" && isPC(roller) && getDread(roller)) trigger = `${roller.name}: критический провал`;
@@ -130,7 +199,66 @@ export async function onMessage(message) {
     await whisperGM(`<p><b>Ужас (для ГМ):</b> ${trigger} в секретной проверке. Автоматически не начислено.</p>`);
     return;
   }
-  await applyDread(targets, trigger, currentTick());
+  await applyDread(targets, trigger, currentTick(), pending);
+}
+
+// Target Helper hooks are local to the rolling client. Its persisted flags are
+// replicated to the active GM; updateChatMessage below covers player rolls too.
+const toolbeltSeen = new Map();
+function toolbeltData(message) { return message.flags?.['pf2e-toolbelt']?.targetHelper; }
+export function onToolbeltSave({ message }) {
+  // rollSave runs before Toolbelt writes the flags: the update is authoritative.
+  if (game.users.activeGM === game.user) return onToolbeltUpdate(message);
+}
+export function onToolbeltUpdate(message, changed = null) {
+  if (game.users.activeGM !== game.user || !toolbeltData(message)) return;
+  if (changed && !Object.keys(changed).some((k) => k.startsWith('flags.pf2e-toolbelt') || (k === 'flags' && changed.flags?.['pf2e-toolbelt']))) return;
+  return serialResult(async () => {
+    const helper = toolbeltData(message);
+    if (!helper) return;
+    for (const [variantId, variant] of Object.entries(helper.saveVariants ?? {})) {
+      for (const [targetId, data] of Object.entries(variant.saves ?? {})) {
+        const key = `${message.id}:${variantId}:${targetId}`;
+        const fingerprint = JSON.stringify([data.roll, data.rerolled ?? null]);
+        if (toolbeltSeen.get(key) === fingerprint) continue;
+        toolbeltSeen.set(key, fingerprint);
+        if (game.users.activeGM !== game.user) continue;
+        const tokenUuid = [...(helper.targets ?? []), ...(helper.splashTargets ?? [])].find((u) => u.endsWith(`.${targetId}`));
+        const target = tokenUuid ? await fromUuid(tokenUuid) : null;
+        const roller = target?.actor;
+        if (!roller || !data.die) continue;
+        const ctx = {
+          type: 'saving-throw', outcome: data.success, unadjustedOutcome: data.unadjustedOutcome,
+          options: helper.options ?? [], dc: { value: variant.dc }, isReroll: !!data.rerolled,
+          origin: { actor: helper.author }, dosAdjustments: data.dosAdjustments,
+        };
+        if (!findResult(key, message) && !relevantCheck(ctx, roller, target.parent ?? canvas.scene)) continue;
+        if (data.rerolled && !await replaceResult(key, message)) continue;
+        const pending = { key, actors: [] };
+        const proxy = { speaker: { scene: target.parent?.id }, blind: !!data.private, whisper: [], target: { actor: message.actor } };
+        const captured = mayChange(ctx, roller, data.die) ? await captureResult(async () => {
+          await correctReroll(ctx, data.die, data.value, roller);
+          await processCheck(proxy, ctx, roller, data.die, pending);
+        }, { actors: [roller, ...partyInZone(target.parent ?? canvas.scene)] }) : { changes: [], messages: [] };
+        await saveResult(key, captured, pending.actors, message);
+      }
+    }
+  });
+}
+
+export function primeToolbelt() {
+  toolbeltSeen.clear();
+  for (const message of game.messages.contents) {
+    for (const [variant, value] of Object.entries(toolbeltData(message)?.saveVariants ?? {})) {
+      for (const [target, data] of Object.entries(value.saves ?? {})) {
+        toolbeltSeen.set(`${message.id}:${variant}:${target}`, JSON.stringify([data.roll, data.rerolled ?? null]));
+      }
+    }
+  }
+}
+
+export function forgetToolbelt(message) {
+  for (const key of toolbeltSeen.keys()) if (key.startsWith(`${message.id}:`)) toolbeltSeen.delete(key);
 }
 
 // ---------- бой ----------

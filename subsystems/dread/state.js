@@ -1,5 +1,5 @@
 // Состояние Ужаса: эффект со счётчиком 1–5 на персонаже = персонаж в зоне ужаса.
-import { UNLIMITED, uniq } from "../../core/pf2e.js";
+import { UNLIMITED, uniq, selectedActors } from "../../core/pf2e.js";
 
 export const MAX_DREAD = 5;
 export const IMMUNITY_SLUG = "heart-meltdown-immunity";
@@ -15,11 +15,21 @@ export const TAG = {
 
 export const getDread = (actor) => actor?.itemTypes?.effect.find((e) => e.slug === "dread") ?? null;
 export const dreadValue = (actor) => getDread(actor)?.system.badge?.value ?? 0;
-export const isPC = (a) => a?.alliance === "party";
+export const isPC = (a) => a?.type !== "party" && a?.alliance === "party";
 export const isEnemy = (a) => a?.alliance === "opposition";
 
+export function partyOnScene(scene = canvas.scene) {
+  return uniq((scene?.tokens ?? []).map((t) => t.actor).filter(isPC));
+}
+
+// Вход в зону должен работать и до появления эффекта Ужаса.
+export function selectedOrParty() {
+  const selected = selectedActors();
+  return selected.length ? selected.filter((a) => a.type !== "party") : partyOnScene();
+}
+
 export function partyInZone(scene) {
-  return uniq((scene?.tokens ?? []).map((t) => t.actor).filter((a) => a && isPC(a) && getDread(a)));
+  return partyOnScene(scene).filter((a) => getDread(a));
 }
 
 export async function setDread(actor, value) {
